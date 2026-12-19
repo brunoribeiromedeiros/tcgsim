@@ -9,6 +9,8 @@ const S = {
   meta: null, mode: null, cards: [], inst: [], names: [], img: {},
   // practice game
   sid: null, seat: 0, frames: [], queue: [], busy: false, saved: null,
+  // both sides: the page plays both seats; S.seat follows whoever has to choose
+  both: false, openHands: false, lastSeat: null, pmode: "bot", scenarios: [], repFile: null,
   // replay
   rep: null, pos: 0, playing: false, timer: null, viewer: null, bottom: 0, watchId: null,
   // interaction
@@ -38,6 +40,9 @@ async function loadHome() {
   for (const id of ["p-you", "p-opp", "w-a", "w-b"]) $("#" + id).innerHTML = deckOpts;
   for (const id of ["p-bot", "w-bot-a", "w-bot-b"]) $("#" + id).innerHTML = botOpts;
   if (playable.length > 1) { $("#p-opp").selectedIndex = 1; $("#w-b").selectedIndex = 1; }
+  pickDecks(JSON.parse(localStorage.getItem("tcgsim.decks") || "[]"));
+  renderCardChips();
+  await loadScenarios();
   for (const id of ["p-start", "w-start"]) $("#" + id).disabled = !playable.length;
   if (STATIC) { $("#r-hint").textContent = "Saved on this device. Practice games save themselves at the end; use Download to keep a copy."; }
   await loadReplays();
@@ -155,10 +160,21 @@ async function loadReplays() {
 
 function seedVal(id) { const v = $(id).value.trim(); return v === "" ? null : parseInt(v, 10); }
 
-async function startPlay() {
+async function startPlay(from) {
   const btn = $("#p-start"); btn.disabled = true;
   try {
-    const r = await api("POST", "/api/play", { you: $("#p-you").value, opp: $("#p-opp").value, bot: $("#p-bot").value, seed: seedVal("#p-seed") });
+    const pick = typeof from === "string" ? from : $("#p-scn").value;
+    let scenario = "";
+    if (pick === "__editor") scenario = $("#s-text").value;
+    else if (pick) {
+      scenario = await api("GET", `/api/scenarios/${encodeURIComponent(pick)}`);
+      const s = S.scenarios.find((x) => x.file === pick);
+      if (s) pickDecks(s.decks);  // a saved scenario names its decks
+    }
+    if (pick === "__editor" && !scenario.trim()) throw new Error("The scenario editor is empty.");
+    localStorage.setItem("tcgsim.decks", JSON.stringify([$("#p-you").value, $("#p-opp").value]));
+    const r = await api("POST", "/api/play", { you: $("#p-you").value, opp: $("#p-opp").value, bot: $("#p-bot").value,
+      seed: seedVal("#p-seed"), mode: S.pmode, scenario, open_hands: $("#p-open").checked });
     await enterGame("play", r);
     S.sid = r.id; S.seat = r.seat; S.frames = []; S.saved = null;
     localStorage.setItem("tcgsim.sid", r.id);
@@ -176,12 +192,14 @@ async function startWatch() {
 }
 
 async function openReplayFile(file) {
-  try { S.watchId = null; await openReplay(await api("GET", `/api/replays/${encodeURIComponent(file)}`)); }
+  try { S.watchId = null; await openReplay(await api("GET", `/api/replays/${encodeURIComponent(file)}`)); S.repFile = file; }
   catch (e) { alert(e.message); }
 }
 
 async function enterGame(mode, data) {
   S.mode = mode; S.cards = data.cards; S.inst = data.inst; S.names = data.names;
+  S.both = mode === "play" && !!data.both; S.openHands = !!data.open_hands; S.lastSeat = null; S.repFile = null;
+  $("#cover").hidden = true;
   S.sel = null; S.picks = []; S.prevDmg = {}; S.queue = []; S.busy = false;
   closeSheet(); $("#banner").hidden = true; $("#log-list").innerHTML = "";
   await probeImages();
@@ -192,7 +210,7 @@ async function enterGame(mode, data) {
 
 function goHome() {
   stopPlaying();
-  $("#game").hidden = true; $("#home").hidden = false; $("#banner").hidden = true; closeSheet();
+  $("#game").hidden = true; $("#home").hidden = false; $("#banner").hidden = true; $("#cover").hidden = true; closeSheet();
   loadReplays(); checkResume();
 }
 
@@ -364,7 +382,9 @@ function renderMid(v) {
   else txt = `<b>Turn ${v.turn}</b> · ${esc(S.names[v.current])}`;
   if (!v.done && S.mode === "play") {
     const d = myDecision();
-    if (d) txt += ` · <b>${esc(d.context === "MAIN" ? "Your move" : d.prompt)}</b>`;
+    // both sides: name the seat only when it isn't the one whose turn it is (e.g. promoting after a Knock Out)
+    const who = d && S.both && (v.setup || d.player !== v.current) ? `${esc(S.names[d.player])}: ` : "";
+    if (d) txt += ` · <b>${who}${esc(d.context === "MAIN" ? "Your move" : d.prompt)}</b>`;
     else if (S.busy || S.queue.length || v.waiting_for !== S.seat) txt += " · bot is playing…";
   }
   if (S.mode === "replay" && !v.done && v.decision) {
@@ -397,6 +417,10 @@ function renderControls() {
     undo.disabled = !!S.busy || !!S.queue.length || !S.frames.length;
     undo.onclick = doUndo;
     row.appendChild(undo);
+    const pin = h(`<button title="Save this position as a scenario">📌</button>`);
+    pin.disabled = !!S.busy || !!S.queue.length;
+    pin.onclick = savePosition;
+    row.appendChild(pin);
     if (d && d.context === "MAIN") {
       const all = h(`<button title="Every legal action">Actions</button>`);
       all.onclick = () => openActions();
@@ -411,6 +435,7 @@ function renderControls() {
       row.appendChild(ch);
     }
     el.appendChild(row);
+    if (S.both) return;
     const sp = h(`<label class="muted" style="font-size:12px">Bot speed <select style="width:auto">
       <option value="0">instant</option><option value="350">fast</option><option value="650">normal</option><option value="1200">slow</option></select></label>`);
     $("select", sp).value = String(S.speed);
@@ -433,16 +458,26 @@ function receive(frames, reset = false) {
   pump();
 }
 
+function deciderOf(v) {
+  return v.decision ? v.decision.player : v.waiting_for ?? v.current;
+}
+
 function showFrame(f, animate) {
   S.frames.push(f);
   appendLog(f.events, S.frames.length - 1);
+  if (S.both) S.seat = deciderOf(f.view);
   render(f, animate);
-  if (f.by !== null && f.by !== S.seat && f.chose.length) toast(`${S.names[f.by].split(" (")[0]}: ${f.asked ? f.asked + " → " : ""}${f.chose.join(", ")}`);
+  if (!S.both && f.by !== null && f.by !== S.seat && f.chose.length) toast(`${S.names[f.by].split(" (")[0]}: ${f.asked ? f.asked + " → " : ""}${f.chose.join(", ")}`);
 }
 
 function pump() {
   if (!S.queue.length) {
     render(S.frame);
+    if (S.both) {
+      // Hidden hands: cover the screen when the other seat takes over, so the device can be passed.
+      if (!S.openHands && !S.frame.view.done && S.lastSeat !== null && S.lastSeat !== S.seat) showCover();
+      S.lastSeat = S.seat;
+    }
     const d = myDecision();
     if (d && d.context !== "MAIN") openDecision(d);
     else if (S.sheetKind === "decision") closeSheet();
@@ -474,7 +509,7 @@ async function doUndo() {
     const r = await api("POST", `/api/play/${S.sid}/undo`);
     S.busy = false; S.sel = null; S.picks = []; closeSheet();
     receive(r.frames, true);
-    toast("Took back your last choice");
+    toast(S.both ? "Took back the last choice" : "Took back your last choice");
   } catch (e) { S.busy = false; toast(e.message, 2500); }
 }
 
@@ -483,8 +518,10 @@ async function gameOver() {
   localStorage.removeItem("tcgsim.sid");
   if (!S.saved) { try { S.saved = (await api("POST", `/api/play/${S.sid}/save`)).file; } catch { /* keep going */ } }
   const won = v.winner === S.seat, draw = v.winner === 2;
+  const title = draw ? "Draw" : S.both ? `${S.names[v.winner]} wins` : won ? "You win" : "You lose";
   const b = $("#banner");
-  b.innerHTML = `<div class="box"><h2 class="${draw ? "" : won ? "win" : "loss"}">${draw ? "Draw" : won ? "You win" : "You lose"}</h2>
+  $("#cover").hidden = true;
+  b.innerHTML = `<div class="box"><h2 class="${draw ? "" : won || S.both ? "win" : "loss"}">${esc(title)}</h2>
     <div class="muted">${esc(v.end_reason)} · turn ${v.turn}</div>
     <div class="row"><button id="g-review" class="primary">Review the replay</button><button id="g-new">New game</button><button id="g-board">Look at the board</button></div></div>`;
   b.hidden = false;
@@ -793,6 +830,195 @@ function toast(msg, ms = 1600) {
 }
 
 // ------------------------------------------------------------------------------------------------------------------
+// Both sides: cover between players; scenarios (start from a chosen opening or position)
+// ------------------------------------------------------------------------------------------------------------------
+
+function showCover() {
+  const c = $("#cover");
+  c.innerHTML = `<div class="box"><h2>${esc(S.names[S.seat])} to play</h2>
+    <div class="muted">Pass the device. Tap when ready to see the hand.</div><button class="primary">Show</button></div>`;
+  c.hidden = false;
+  c.onclick = () => { c.hidden = true; };
+}
+
+function setMode(m) {
+  S.pmode = m === "both" ? "both" : "bot";
+  document.querySelectorAll("#p-mode button").forEach((b) => b.classList.toggle("on", b.dataset.m === S.pmode));
+  const both = S.pmode === "both";
+  $("#p-bot-row").hidden = both; $("#p-open-row").hidden = !both;
+  $("#p-you-label").textContent = both ? "Seat 1 deck" : "Your deck";
+  $("#p-opp-label").textContent = both ? "Seat 2 deck" : "Bot's deck";
+  $("#p-hint").textContent = both
+    ? "You play both seats; the board turns to whoever has to choose. With open hands off, the screen covers itself between players, so you can pass the device."
+    : "The bot only sees what its player could see: never your hand, deck order or prizes.";
+  localStorage.setItem("tcgsim.mode", S.pmode);
+}
+
+// Select the decks a scenario names ("deck:" lines), when they're in the list.
+function pickDecks(names) {
+  let hit = false;
+  ["#p-you", "#p-opp"].forEach((id, i) => {
+    const n = names?.[i];
+    if (!n) return;
+    const opt = [...$(id).options].find((o) => o.value === n || o.value === `${n}.txt`);
+    if (opt) { $(id).value = opt.value; hit = true; }
+  });
+  if (hit) renderCardChips();
+  return hit;
+}
+
+async function loadScenarios() {
+  S.scenarios = await api("GET", "/api/scenarios");
+  const sel = $("#p-scn"), cur = sel.value;
+  sel.innerHTML = `<option value="">Normal setup</option><option value="__editor">The scenario in the editor</option>`
+    + S.scenarios.map((s) => `<option value="${esc(s.file)}">${esc(s.title)}</option>`).join("");
+  if ([...sel.options].some((o) => o.value === cur)) sel.value = cur;
+  const ul = $("#s-list");
+  ul.innerHTML = S.scenarios.length ? "" : `<li class="muted">No saved scenarios yet. Write one below, or press 📌 in a game.</li>`;
+  for (const s of S.scenarios) {
+    const kind = s.turn ? `position, turn ${s.turn}` : "opening";
+    const decks = s.decks.filter(Boolean).map((d) => d.replace(/\.txt$/, "").replace(/_/g, " "));
+    const li = h(`<li><div><b>${esc(s.title)}</b> <span class="muted">${esc(kind)}</span></div>
+      <div class="meta">${esc(decks.join(" vs ") || "any decks")}${s.problems.length ? ` · <span class="loss">${esc(s.problems[0])}</span>` : ""}</div>
+      <div class="meta"><button class="small pl">Play</button> <button class="small ed">Edit</button> <button class="small del">Delete</button></div></li>`);
+    $(".ed", li).onclick = () => editScenario(s.file);
+    $(".pl", li).onclick = async () => { await editScenario(s.file, false); startPlay("__editor"); };
+    $(".del", li).onclick = async () => {
+      if (confirm(`Delete ${s.title}?`)) { await api("DELETE", `/api/scenarios/${encodeURIComponent(s.file)}`); loadScenarios(); }
+    };
+    ul.appendChild(li);
+  }
+}
+
+async function editScenario(file, scroll = true) {
+  const text = await api("GET", `/api/scenarios/${encodeURIComponent(file)}`);
+  const s = S.scenarios.find((x) => x.file === file);
+  $("#s-text").value = text;
+  $("#s-name").value = s ? s.title : file.replace(/\.txt$/, "");
+  if (s) pickDecks(s.decks);
+  $("#s-msg").textContent = "";
+  if (scroll) $("#s-text").scrollIntoView({ block: "center", behavior: "smooth" });
+}
+
+// Tap-to-insert card names from the two picked decks.
+function renderCardChips() {
+  const box = $("#s-cards");
+  box.innerHTML = "";
+  [["#p-you", 1], ["#p-opp", 2]].forEach(([id, seat]) => {
+    const d = S.meta?.decks.find((x) => x.file === $(id).value);
+    if (!d) return;
+    const row = h(`<div class="chiprow"><span class="muted">Seat ${seat}</span></div>`);
+    for (const c of d.cards) {
+      const b = h(`<button class="chipbtn" type="button">${esc(c)}</button>`);
+      b.onclick = () => insertCard(c);
+      row.appendChild(b);
+    }
+    box.appendChild(row);
+  });
+}
+
+function insertCard(name) {
+  const ta = $("#s-text");
+  const a = ta.selectionStart ?? ta.value.length, b = ta.selectionEnd ?? a;
+  const line = ta.value.slice(0, a).split("\n").pop();
+  const sep = /^\s*$/.test(line) || /[:>|,]\s*$/.test(line) ? (/\S$/.test(line) ? " " : "") : ", ";
+  ta.value = ta.value.slice(0, a) + sep + name + ta.value.slice(b);
+  const at = a + sep.length + name.length;
+  ta.focus(); ta.setSelectionRange(at, at);
+}
+
+const SCN_OPENING = `first: 1
+
+[seat 1]
+hand: 
+prizes: 
+top: 
+
+[seat 2]
+hand: 
+`;
+const SCN_POSITION = `turn: 3
+to move: 1
+draw: yes
+
+[seat 1]
+active: 
+bench: 
+hand: 
+hand size: 6
+prize count: 6
+discard: 
+
+[seat 2]
+active: 
+bench: 
+hand size: 6
+prize count: 6
+discard: 
+`;
+
+function deckLinesAdded(text) {
+  if (/^\s*deck\s*:/im.test(text)) return text;
+  const stems = [$("#p-you").value, $("#p-opp").value].map((f) => f.replace(/\.txt$/, ""));
+  return text.replace(/^\s*\[\s*(?:seat|player)?\s*([12])\s*\]\s*$/gim, (m, n) => `${m.trim()}\ndeck: ${stems[+n - 1]}`);
+}
+
+async function checkScenario() {
+  const msg = $("#s-msg");
+  try {
+    const r = await api("POST", "/api/scenarios/check", { text: $("#s-text").value, you: $("#p-you").value, opp: $("#p-opp").value });
+    msg.innerHTML = r.problems.length ? `<span class="loss">${r.problems.map(esc).join("<br>")}</span>` : `<span class="win">${esc(r.summary)}</span>`;
+    return !r.problems.length;
+  } catch (e) { msg.innerHTML = `<span class="loss">${esc(e.message)}</span>`; return false; }
+}
+
+async function saveScenario() {
+  const name = $("#s-name").value.trim(), msg = $("#s-msg");
+  if (!name) { msg.textContent = "Give the scenario a name first."; return; }
+  if (!await checkScenario()) return;
+  try {
+    const text = deckLinesAdded($("#s-text").value);
+    $("#s-text").value = text;
+    const r = await api("POST", "/api/scenarios", { name, text });
+    msg.innerHTML = `<span class="win">Saved as ${esc(r.file)}.</span>`;
+    await loadScenarios();
+    $("#p-scn").value = r.file;
+  } catch (e) { msg.innerHTML = `<span class="loss">${esc(e.message)}</span>`; }
+}
+
+// 📌: the current position (practice game or replay frame) as scenario text, to save or edit.
+async function savePosition() {
+  let r;
+  try {
+    if (S.mode === "play") r = await api("POST", `/api/play/${S.sid}/scenario`);
+    else if (S.watchId) r = await api("POST", `/api/watch/${S.watchId}/scenario`, { pos: S.pos });
+    else if (S.repFile) r = await api("POST", `/api/replays/${encodeURIComponent(S.repFile)}/scenario`, { pos: S.pos });
+    else { toast("This replay isn't saved: save it first", 2500); return; }
+  } catch (e) { toast(e.message, 3000); return; }
+  const body = h(`<div class="scnsave">
+    <label>Name <input class="nm" value="${esc(`Turn ${S.frame.view.turn} position`)}"></label>
+    <textarea rows="12" spellcheck="false"></textarea>
+    <div class="row"><button class="primary sv">Save scenario</button><button class="ed">Edit on the menu</button></div>
+    <div class="muted msg">Saved positions keep the real hands and Prize cards. Delete a "prizes:" or "hand:" line to make that part random.</div></div>`);
+  $("textarea", body).value = r.text;
+  $(".sv", body).onclick = async () => {
+    try {
+      const out = await api("POST", "/api/scenarios", { name: $(".nm", body).value.trim() || "position", text: $("textarea", body).value });
+      $(".msg", body).innerHTML = `<span class="win">Saved as ${esc(out.file)}. Start it from the menu (Play → Start from).</span>`;
+    } catch (e) { $(".msg", body).innerHTML = `<span class="loss">${esc(e.message)}</span>`; }
+  };
+  $(".ed", body).onclick = () => {
+    const text = $("textarea", body).value, name = $(".nm", body).value;
+    goHome();
+    $("#s-text").value = text; $("#s-name").value = name;
+    pickDecks(r.decks);
+    $("#p-scn").value = "__editor";
+    setTimeout(() => $("#s-text").scrollIntoView({ block: "center" }), 50);
+  };
+  openSheet("Save this position", body, "scenario");
+}
+
+// ------------------------------------------------------------------------------------------------------------------
 // Replay viewer
 // ------------------------------------------------------------------------------------------------------------------
 
@@ -851,6 +1077,7 @@ function renderTransport(el) {
     <select data-a="view" title="Whose hidden cards to show"><option value="all">show all cards</option>
       <option value="0">${esc(S.names[0].split(" (")[0])}'s view</option><option value="1">${esc(S.names[1].split(" (")[0])}'s view</option></select>
     <button data-a="flip" title="Swap sides">⇅</button>
+    <button data-a="pin" title="Save this position as a scenario">📌</button>
     ${S.watchId ? '<button data-a="save" title="Save to replays/">Save</button>' : ""}
   </div>`);
   const chosen = next && next.chose.length ? `${esc(S.names[next.by].split(" (")[0])} chooses: ${next.asked ? esc(next.asked) + " → " : ""}${esc(next.chose.join(", "))}` : f.view.done ? "Game over" : "";
@@ -867,6 +1094,7 @@ function renderTransport(el) {
     else if (a === "ns") { stopPlaying(); seek(S.pos + 1, true); }
     else if (a === "pl") { S.playing = !S.playing; if (S.playing) playLoop(); else stopPlaying(); renderControls(); }
     else if (a === "flip") { S.bottom = 1 - S.bottom; seek(S.pos); }
+    else if (a === "pin") { stopPlaying(); savePosition(); }
     else if (a === "save") { try { toast("Saved as " + (await api("POST", `/api/watch/${S.watchId}/save`)).file, 2500); } catch (er) { toast(er.message); } }
   };
   $("input[type=range]", box).oninput = (e) => { stopPlaying(); seek(+e.target.value); };
@@ -901,7 +1129,17 @@ function sizeBoard() {
 
 window.addEventListener("resize", () => { sizeBoard(); if (S.frame) fitBoard(); });
 $("#board").addEventListener("click", onBoardClick);
-$("#p-start").onclick = startPlay;
+$("#p-start").onclick = () => startPlay();
+$("#p-mode").onclick = (e) => { const b = e.target.closest("button"); if (b) setMode(b.dataset.m); };
+setMode(localStorage.getItem("tcgsim.mode") || "bot");
+$("#p-you").onchange = $("#p-opp").onchange = renderCardChips;
+$("#p-scn").onchange = () => { const s = S.scenarios.find((x) => x.file === $("#p-scn").value); if (s) pickDecks(s.decks); };
+$("#s-tpl-open").onclick = () => { $("#s-text").value = SCN_OPENING; $("#s-msg").textContent = ""; };
+$("#s-tpl-pos").onclick = () => { $("#s-text").value = SCN_POSITION; $("#s-msg").textContent = ""; };
+$("#s-clear").onclick = () => { $("#s-text").value = ""; $("#s-name").value = ""; $("#s-msg").textContent = ""; };
+$("#s-check").onclick = checkScenario;
+$("#s-save").onclick = saveScenario;
+$("#s-play").onclick = async () => { if (await checkScenario()) startPlay("__editor"); };
 $("#d-save").onclick = addDeck;
 $("#d-restore").onclick = async () => {
   if (!confirm("Add the built-in decks and sample games back? Your own decks and replays stay.")) return;
@@ -927,7 +1165,7 @@ $("#log-list").addEventListener("click", (e) => {
   if (li && S.mode === "replay") { stopPlaying(); seek(+li.dataset.f); renderControls(); }
 });
 document.addEventListener("keydown", (e) => {
-  if (S.mode !== "replay" || $("#game").hidden || e.target.matches("input,select")) return;
+  if (S.mode !== "replay" || $("#game").hidden || e.target.matches("input,select,textarea")) return;
   if (e.key === "ArrowRight") { stopPlaying(); seek(S.pos + 1, true); }
   else if (e.key === "ArrowLeft") { stopPlaying(); seek(S.pos - 1); }
   else if (e.key === " ") { e.preventDefault(); S.playing = !S.playing; if (S.playing) playLoop(); else stopPlaying(); renderControls(); }

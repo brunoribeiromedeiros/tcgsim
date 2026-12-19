@@ -77,6 +77,10 @@ from tcgsim.webapp import handle
       if (!seen.has(d.id)) await call("POST", "/api/decks", { name: d.name, text: d.text });
       seen.add(d.id);
     }
+    for (const s of b.scenarios || []) {
+      if (!seen.has(s.id)) await call("POST", "/api/scenarios", { name: s.name, text: s.text });
+      seen.add(s.id);
+    }
     for (const r of b.replays) {
       if (!seen.has(r.id) || (newDeploy && have.has(r.file))) await call("POST", "/api/replays", { name: r.file, text: r.text });
       seen.add(r.id);

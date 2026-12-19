@@ -7,9 +7,9 @@
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <title>tcgsim</title>
-<link rel="stylesheet" href="static/style.css?v=48b67430ab69">
-<script>window.TCGSIM_STATIC = { version: "48b67430ab69" };</script>
-<script src="boot.js?v=48b67430ab69"></script>
+<link rel="stylesheet" href="static/style.css?v=df6844fc0e6e">
+<script>window.TCGSIM_STATIC = { version: "df6844fc0e6e" };</script>
+<script src="boot.js?v=df6844fc0e6e"></script>
 </head>
 <body>
 
@@ -19,14 +19,52 @@
   <div id="home-msg" hidden></div>
   <div class="panels">
     <section class="panel">
-      <h2>Play against a bot</h2>
-      <label>Your deck <select id="p-you"></select></label>
-      <label>Bot's deck <select id="p-opp"></select></label>
-      <label>Bot <select id="p-bot"></select></label>
+      <h2>Play</h2>
+      <div class="seg" id="p-mode" role="tablist">
+        <button data-m="bot" class="on" role="tab">Against a bot</button>
+        <button data-m="both" role="tab">Both sides</button>
+      </div>
+      <label><span id="p-you-label">Your deck</span> <select id="p-you"></select></label>
+      <label><span id="p-opp-label">Bot's deck</span> <select id="p-opp"></select></label>
+      <label id="p-bot-row">Bot <select id="p-bot"></select></label>
+      <label id="p-open-row" class="check" hidden><input type="checkbox" id="p-open" checked>
+        Open hands: see both hands (decks and Prize cards stay hidden)</label>
+      <label>Start from <select id="p-scn"></select></label>
       <label>Seed <input id="p-seed" type="number" placeholder="random"></label>
       <button id="p-start" class="primary">Start game</button>
       <button id="p-resume" hidden>Resume your game</button>
-      <p class="hint">The bot only sees what its player could see: never your hand, deck order or prizes.</p>
+      <p class="hint" id="p-hint">The bot only sees what its player could see: never your hand, deck order or prizes.</p>
+    </section>
+    <section class="panel scenarios">
+      <h2>Scenarios</h2>
+      <ul id="s-list"></ul>
+      <label>Name <input id="s-name" placeholder="e.g. Lucario: engine first, 1 search card"></label>
+      <label>Scenario (uses the decks picked under Play)
+        <textarea id="s-text" rows="10" spellcheck="false" placeholder="first: 1&#10;[seat 1]&#10;hand: Solrock, Poké Pad, Fighting Energy"></textarea></label>
+      <div class="row wrap">
+        <button class="small" id="s-tpl-open" title="Fix some cards of the opening hands">Opening template</button>
+        <button class="small" id="s-tpl-pos" title="The whole board at the start of a turn">Position template</button>
+        <button class="small" id="s-clear">Clear</button>
+      </div>
+      <div id="s-cards"></div>
+      <div class="row">
+        <button id="s-check">Check</button>
+        <button id="s-save">Save</button>
+        <button id="s-play" class="primary">Play it</button>
+      </div>
+      <p class="hint" id="s-msg"></p>
+      <details class="hint"><summary>How to write a scenario</summary>
+        <p><b>Opening</b> (default): <code>hand:</code>, <code>prizes:</code> and <code>top:</code> (next draws, in
+          order) fix some cards; the rest is random and the setup is played as usual. <code>first: 1</code> or
+          <code>2</code> skips the coin flip.</p>
+        <p><b>Position</b>: <code>turn: 3</code> and <code>to move: 1</code>, then per seat <code>active:</code>,
+          <code>bench:</code> (<code>Riolu &gt; Mega Lucario ex | energy: Fighting Energy x2 | tool: Air Balloon |
+          damage: 30</code>), <code>hand:</code> + <code>hand size:</code>, <code>prize count:</code>,
+          <code>discard:</code>, <code>stadium:</code>, <code>ko last turn: yes</code>. <code>draw: no</code> starts
+          after the draw (then <code>used: supporter, energy</code> works).</p>
+        <p>Cards not placed are shuffled into the deck. Names ignore case and accents; <code>x3</code> repeats a
+          card. Tap a card below the editor to insert it. In a game, <b>📌</b> saves the current position.</p>
+      </details>
     </section>
     <section class="panel">
       <h2>Watch a bot game</h2>
@@ -87,7 +125,8 @@
 <button id="sheet-restore" hidden>▴ Choice</button>
 <div id="toast"></div>
 <div id="banner" hidden></div>
+<div id="cover" hidden></div>
 
-<script src="static/app.js?v=48b67430ab69"></script>
+<script src="static/app.js?v=df6844fc0e6e"></script>
 </body>
 </html>
